@@ -47,6 +47,8 @@ import { MinSlotsMatrix } from "./components/LeagueSlotTables";
 import { formatInrCompact, parseBidInput } from "./lib/moneyInr";
 
 const DEFAULT_STARTING_PURSE = 60_000_000;
+const ACTIONS_PASSWORD = "kreede123";
+const SESSION_UNLOCK_KEY = "kreede-actions-unlocked";
 
 function roundMoney(n: number): number {
   return Math.round(n * 100) / 100;
@@ -125,8 +127,19 @@ export function App() {
   const [editAmountText, setEditAmountText] = useState("");
   const [editConfirm, setEditConfirm] = useState<{ amount: number; summary: string } | null>(null);
   const [saleEditError, setSaleEditError] = useState<string | null>(null);
-  const [page, setPage] = useState<"setup" | "dashboard" | "auction">("setup");
+  const [page, setPage] = useState<"setup" | "dashboard" | "auction">("dashboard");
   const [showSlotRules, setShowSlotRules] = useState(false);
+  const [actionsUnlocked, setActionsUnlocked] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem(SESSION_UNLOCK_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [pendingProtectedPage, setPendingProtectedPage] = useState<"setup" | "auction">("setup");
 
   const resetAuctionStateFromWorkbook = useCallback(
     (buf: ArrayBuffer) => {
@@ -867,6 +880,41 @@ export function App() {
     commitSaleEdit(editConfirm.amount);
   }, [editConfirm, commitSaleEdit]);
 
+  const unlockActions = useCallback(() => {
+    if (authPassword !== ACTIONS_PASSWORD) {
+      setAuthError("Incorrect password.");
+      return;
+    }
+    try {
+      window.sessionStorage.setItem(SESSION_UNLOCK_KEY, "1");
+    } catch {
+      // Ignore storage failures; state still unlocks for current runtime.
+    }
+    setActionsUnlocked(true);
+    setAuthOpen(false);
+    setAuthPassword("");
+    setAuthError(null);
+    setPage(pendingProtectedPage);
+  }, [authPassword, pendingProtectedPage]);
+
+  const navigatePage = useCallback(
+    (next: "setup" | "dashboard" | "auction") => {
+      if (next === "dashboard") {
+        setPage("dashboard");
+        return;
+      }
+      if (actionsUnlocked) {
+        setPage(next);
+        return;
+      }
+      setPendingProtectedPage(next);
+      setAuthError(null);
+      setAuthPassword("");
+      setAuthOpen(true);
+    },
+    [actionsUnlocked],
+  );
+
   return (
     <>
       <header>
@@ -880,21 +928,21 @@ export function App() {
           <button
             type="button"
             className={page === "setup" ? "active" : "secondary"}
-            onClick={() => setPage("setup")}
+            onClick={() => navigatePage("setup")}
           >
             1. Setup
           </button>
           <button
             type="button"
             className={page === "dashboard" ? "active" : "secondary"}
-            onClick={() => setPage("dashboard")}
+            onClick={() => navigatePage("dashboard")}
           >
             2. Dashboard
           </button>
           <button
             type="button"
             className={page === "auction" ? "active" : "secondary"}
-            onClick={() => setPage("auction")}
+            onClick={() => navigatePage("auction")}
           >
             3. Auction
           </button>
@@ -1725,6 +1773,45 @@ export function App() {
                   )}
                 </div>
               ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {authOpen && (
+        <div
+          className="auth-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Unlock actions"
+          onClick={() => setAuthOpen(false)}
+        >
+          <div className="auth-dialog card" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: "0 0 0.4rem" }}>Password required</h3>
+            <p className="hint" style={{ marginTop: 0 }}>
+              Setup and Auction actions are protected. Dashboard stays open to everyone.
+            </p>
+            <label style={{ display: "block", fontSize: "0.85rem" }}>
+              Password
+              <input
+                type="password"
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") unlockActions();
+                }}
+                style={{ width: "100%", marginTop: "0.35rem" }}
+                autoFocus
+              />
+            </label>
+            {authError && <p className="error" style={{ marginBottom: 0 }}>{authError}</p>}
+            <div className="bid-confirm-actions">
+              <button type="button" onClick={unlockActions}>
+                Unlock
+              </button>
+              <button type="button" className="secondary" onClick={() => setAuthOpen(false)}>
+                Cancel
+              </button>
             </div>
           </div>
         </div>

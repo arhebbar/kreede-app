@@ -372,6 +372,21 @@ button:disabled {
   font-size: 0.85rem;
 }
 
+.auth-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1700;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.auth-dialog {
+  width: min(520px, 100%);
+}
+
 .player-meta {
   min-width: 0;
 }
