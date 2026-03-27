@@ -372,6 +372,20 @@ button:disabled {
   font-size: 0.85rem;
 }
 
+.sport-players-table-wrap {
+  margin-top: 0.75rem;
+  overflow: auto;
+}
+
+.sport-players-table {
+  min-width: 780px;
+}
+
+.sport-players-cell-list {
+  display: grid;
+  gap: 0.2rem;
+}
+
 .auth-backdrop {
   position: fixed;
   inset: 0;
@@ -385,6 +399,67 @@ button:disabled {
 
 .auth-dialog {
   width: min(520px, 100%);
+}
+
+.admin-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1750;
+  background: rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  overflow: auto;
+}
+
+.admin-modal-dialog {
+  width: min(920px, 100%);
+  max-height: 92vh;
+  overflow: auto;
+}
+
+.admin-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.admin-player-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.admin-player-card {
+  border: 1px solid var(--border);
+  background: var(--surface2);
+  border-radius: 10px;
+  padding: 0.75rem;
+}
+
+.admin-player-actions {
+  margin-top: 0.55rem;
+}
+
+.admin-sport-editor {
+  display: grid;
+  gap: 0.55rem;
+  margin-top: 0.35rem;
+}
+
+.admin-sport-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.35rem 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.admin-sport-row:last-child {
+  border-bottom: none;
 }
 
 .player-meta {
@@ -504,6 +579,28 @@ button:disabled {
   padding: 0.3rem 0.55rem;
 }
 
+.sold-grid-four {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.sold-grid-by-sport {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.75rem;
+}
+
+.sold-column {
+  padding: 0.65rem 0.75rem;
+}
+
+.sold-column-title {
+  margin: 0 0 0.4rem;
+  font-size: 0.86rem;
+  color: var(--text);
+}
+
 .sale-edit-panel {
   width: 100%;
   flex-basis: 100%;
@@ -560,6 +657,18 @@ button.danger {
   min-width: 180px;
 }
 
+@media (max-width: 1100px) {
+  .sold-grid-four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 700px) {
+  .sold-grid-four {
+    grid-template-columns: 1fr;
+  }
+}
+
 .tabs {
   display: flex;
   gap: 0.35rem;
@@ -583,6 +692,7 @@ button.danger {
   gap: 0.35rem;
   flex-wrap: wrap;
   margin-top: 0.75rem;
+  margin-bottom: 0.75rem;
 }
 
 .page-nav button.active {

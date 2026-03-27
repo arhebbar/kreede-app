@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Player, Sale, Team } from "./types";
 import { TEAM_DEF } from "./constants/teams";
 import { parseAuctionSheetBuffer } from "./lib/parseAuctionSheet";
-import { parseRegistrationsBuffer, type RegistrationRow } from "./lib/parseRegistrations";
-import { displayName } from "./lib/normalize";
+import { parseRegistrationsBuffer, registrationAge, type RegistrationRow } from "./lib/parseRegistrations";
+import { displayName, normalizePlayerKey } from "./lib/normalize";
 import { initials, photoUrlForDisplay } from "./lib/drive";
 import { getSlotConfigs, LEVEL_ROW_ORDER, SPORT_COL_ORDER } from "./data/kreede2026Slots";
 import { matchesSportLevelFilter } from "./lib/playerFilter";
@@ -45,6 +45,9 @@ import {
 } from "./lib/consolidatedSheetLink";
 import { MinSlotsMatrix } from "./components/LeagueSlotTables";
 import { formatInrCompact, parseBidInput } from "./lib/moneyInr";
+import { hasSupabaseConfig } from "./lib/supabase/client";
+import { uploadWorkbooksToDb } from "./lib/supabase/importUpload";
+import { loadSnapshotFromSupabase } from "./lib/supabase/snapshot";
 
 const DEFAULT_STARTING_PURSE = 60_000_000;
 const ACTIONS_PASSWORD = "kreede123";
@@ -108,7 +111,25 @@ export function App() {
   const [filterSport, setFilterSport] = useState("");
   const [filterLevel, setFilterLevel] = useState("");
   const [filter, setFilter] = useState("");
+  const [soldFilterTeam, setSoldFilterTeam] = useState("");
+  const [soldFilterSport, setSoldFilterSport] = useState("");
+  const [soldFilterLevel, setSoldFilterLevel] = useState("");
+  const [soldSortBy, setSoldSortBy] = useState<"recent" | "level" | "price-desc" | "price-asc">(
+    "price-desc",
+  );
   const [tab, setTab] = useState<"unsold" | "sold">("unsold");
+
+  const [adminFilterSport, setAdminFilterSport] = useState("");
+  const [adminFilterLevel, setAdminFilterLevel] = useState("");
+
+  const [adminModalMode, setAdminModalMode] = useState<"add" | "edit" | null>(null);
+  const [adminModalPlayerId, setAdminModalPlayerId] = useState<string | null>(null);
+  const [adminDraftName, setAdminDraftName] = useState("");
+  const [adminDraftMembershipNo, setAdminDraftMembershipNo] = useState("");
+  const [adminDraftSports, setAdminDraftSports] = useState<
+    Array<{ sport: string; levelKey: string }>
+  >([]);
+  const [adminModalError, setAdminModalError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [bidConfirm, setBidConfirm] = useState<{ amount: number; summary: string } | null>(
     null,
@@ -127,7 +148,7 @@ export function App() {
   const [editAmountText, setEditAmountText] = useState("");
   const [editConfirm, setEditConfirm] = useState<{ amount: number; summary: string } | null>(null);
   const [saleEditError, setSaleEditError] = useState<string | null>(null);
-  const [page, setPage] = useState<"setup" | "dashboard" | "auction">("dashboard");
+  const [page, setPage] = useState<"setup" | "admin" | "dashboard" | "auction">("dashboard");
   const [showSlotRules, setShowSlotRules] = useState(false);
   const [actionsUnlocked, setActionsUnlocked] = useState<boolean>(() => {
     try {
@@ -139,7 +160,14 @@ export function App() {
   const [authOpen, setAuthOpen] = useState(false);
   const [authPassword, setAuthPassword] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
-  const [pendingProtectedPage, setPendingProtectedPage] = useState<"setup" | "auction">("setup");
+  const [pendingProtectedPage, setPendingProtectedPage] = useState<
+    "setup" | "admin" | "auction"
+  >("setup");
+  const [lastAuctionUploadBuffer, setLastAuctionUploadBuffer] = useState<ArrayBuffer | null>(null);
+  const [dbImportStatus, setDbImportStatus] = useState<string | null>(null);
+  const dbImportInFlightRef = useRef(false);
+  const didTrySupabaseBootstrapRef = useRef(false);
+  const lastDbImportedAuctionBufferRef = useRef<ArrayBuffer | null>(null);
 
   const resetAuctionStateFromWorkbook = useCallback(
     (buf: ArrayBuffer) => {
@@ -231,6 +259,24 @@ export function App() {
       setConsolidatedFileLinked(false);
     });
   }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    if (didTrySupabaseBootstrapRef.current) return;
+    if (!hasSupabaseConfig()) return;
+    didTrySupabaseBootstrapRef.current = true;
+
+    void loadSnapshotFromSupabase()
+      .then((snapshot) => {
+        if (!snapshot) return;
+        if (snapshot.players.length > 0) setPlayers(snapshot.players);
+        if (snapshot.teams.length > 0) setTeams(snapshot.teams);
+        if (snapshot.sales.length > 0) setSales(snapshot.sales);
+      })
+      .catch((e) => {
+        console.warn("Supabase bootstrap:", e);
+      });
+  }, [hydrated]);
 
   useEffect(() => {
     if (tab !== "sold") {
@@ -447,6 +493,25 @@ export function App() {
     return m;
   }, [teams]);
 
+  const levelLabelByKey = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const r of LEVEL_ROW_ORDER) m.set(r.key, r.label);
+    return m;
+  }, []);
+
+  const validLevelsBySport = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const sport of SPORT_COL_ORDER) {
+      const keys = slotConfigs
+        .filter((c) => c.sport === sport)
+        .map((c) => c.levelKey);
+      const uniq = new Set(keys);
+      const ordered = LEVEL_ROW_ORDER.map((r) => r.key).filter((k) => uniq.has(k));
+      if (ordered.length > 0) m.set(sport, ordered);
+    }
+    return m;
+  }, [slotConfigs]);
+
   const teamSlotCounts = useMemo(
     () => replaySlotCountsFromSales(sales, players, slotConfigs),
     [sales, players, slotConfigs],
@@ -471,18 +536,32 @@ export function App() {
     const sportNorm = normalizeSportName(sportPlayersSport);
     const relevantConfigs = slotConfigs.filter((c) => c.sport === sportPlayersSport);
     const relevantLevelKeys = new Set(relevantConfigs.map((c) => c.levelKey));
+    const minPerTeamByLevel = new Map(
+      relevantConfigs.map((c) => [c.levelKey, c.minPerTeam] as const),
+    );
 
-    type Bucket = { levelKey: string; label: string; picked: Player[]; pending: Player[] };
+    type Bucket = {
+      levelKey: string;
+      label: string; // includes min required
+      minPerTeam: number;
+      byTeam: Map<string, Player[]>;
+      unsold: Player[];
+    };
 
-    const buckets: Bucket[] = LEVEL_ROW_ORDER.map(({ key, label }) => ({
-      levelKey: key,
-      label,
-      picked: [],
-      pending: [],
-    }));
+    const buckets: Bucket[] = LEVEL_ROW_ORDER.filter((r) =>
+      relevantLevelKeys.has(r.key),
+    ).map((r) => {
+      const minPerTeam = minPerTeamByLevel.get(r.key) ?? 0;
+      return {
+        levelKey: r.key,
+        label: `${r.label} (${minPerTeam})`,
+        minPerTeam,
+        byTeam: new Map<string, Player[]>(),
+        unsold: [],
+      };
+    });
 
-    const pickedSeen = new Set<string>(); // `${playerId}|${levelKey}`
-    const pendingSeen = new Set<string>(); // `${playerId}|${levelKey}`
+    const seen = new Set<string>(); // `${playerId}|${levelKey}`
 
     for (const p of players) {
       for (const se of p.sports) {
@@ -496,17 +575,16 @@ export function App() {
         if (!bucket) continue;
 
         const composite = `${p.id}|${canonLevel}`;
-        const teamId = saleByPlayerId.get(p.id);
-        const isPicked = teamId != null;
+        if (seen.has(composite)) continue;
+        seen.add(composite);
 
-        if (isPicked) {
-          if (pickedSeen.has(composite)) continue;
-          pickedSeen.add(composite);
-          bucket.picked.push(p);
+        const teamId = saleByPlayerId.get(p.id);
+        if (teamId) {
+          const arr = bucket.byTeam.get(teamId) ?? [];
+          arr.push(p);
+          bucket.byTeam.set(teamId, arr);
         } else {
-          if (pendingSeen.has(composite)) continue;
-          pendingSeen.add(composite);
-          bucket.pending.push(p);
+          bucket.unsold.push(p);
         }
       }
     }
@@ -515,12 +593,15 @@ export function App() {
     for (const b of buckets) {
       const sorter = (a: Player, c: Player) =>
         displayName(a.name).localeCompare(displayName(c.name));
-      b.picked.sort(sorter);
-      b.pending.sort(sorter);
+      b.unsold.sort(sorter);
+      for (const t of teams) {
+        const arr = b.byTeam.get(t.id);
+        if (arr) arr.sort(sorter);
+      }
     }
 
     return buckets;
-  }, [sportPlayersSport, players, saleByPlayerId, slotConfigs]);
+  }, [sportPlayersSport, players, saleByPlayerId, slotConfigs, teams]);
 
   const leagueSlotsLeft = useMemo(
     () => leagueSlotsRemaining(slotConfigs, teamSlotCounts),
@@ -596,22 +677,12 @@ export function App() {
     setError(null);
   }, [sales]);
 
-  const onRegistrationsFile = async (f: File | null) => {
-    setError(null);
-    if (!f) {
-      setRegistrations(null);
-      return;
-    }
-    const buf = await f.arrayBuffer();
-    const map = parseRegistrationsBuffer(buf, refDate);
-    setRegistrations(map);
-  };
-
   const onAuctionFile = async (f: File | null) => {
     setError(null);
     if (!f) {
       setAuctionBuffer(null);
       setPlayers([]);
+      setLastAuctionUploadBuffer(null);
       if (!consolidatedFileLinked) {
         setSales([]);
         setBaseSales(null);
@@ -622,8 +693,11 @@ export function App() {
       return;
     }
     const buf = await f.arrayBuffer();
+    // Single-file upload mode: parse registrations data from the same workbook when available.
+    setRegistrations(parseRegistrationsBuffer(buf, refDate));
     resetAuctionStateFromWorkbook(buf);
     setSelectedId(null);
+    setLastAuctionUploadBuffer(buf);
   };
 
   useEffect(() => {
@@ -634,6 +708,38 @@ export function App() {
     const reg = registrations ?? new Map<string, RegistrationRow>();
     setPlayers(parseAuctionSheetBuffer(auctionBuffer, reg, refDate));
   }, [auctionBuffer, registrations, refDate]);
+
+  useEffect(() => {
+    if (!hasSupabaseConfig()) return;
+    if (!lastAuctionUploadBuffer) return;
+    if (dbImportInFlightRef.current) return;
+
+    const alreadyImported = lastDbImportedAuctionBufferRef.current === lastAuctionUploadBuffer;
+    if (alreadyImported) return;
+
+    dbImportInFlightRef.current = true;
+    setDbImportStatus("Syncing uploaded files to DB...");
+    void uploadWorkbooksToDb({
+      auctionBuffer: lastAuctionUploadBuffer,
+    })
+      .then(async (result) => {
+        setDbImportStatus(`DB sync complete (${result.players} players, ${result.sales} sales).`);
+        lastDbImportedAuctionBufferRef.current = lastAuctionUploadBuffer;
+        const snapshot = await loadSnapshotFromSupabase();
+        if (snapshot) {
+          setPlayers(snapshot.players);
+          if (snapshot.teams.length > 0) setTeams(snapshot.teams);
+          setSales(snapshot.sales);
+        }
+      })
+      .catch((e) => {
+        setDbImportStatus(null);
+        setError(e instanceof Error ? e.message : "Could not sync uploaded files to DB.");
+      })
+      .finally(() => {
+        dbImportInFlightRef.current = false;
+      });
+  }, [lastAuctionUploadBuffer]);
 
   const selected = useMemo(
     () => players.find((p) => p.id === selectedId) ?? null,
@@ -650,6 +756,182 @@ export function App() {
     }
     return list;
   }, [unsoldPlayers, filterSport, filterLevel, filter]);
+
+  const adminFilteredPlayers = useMemo(() => {
+    const list = players.filter((p) =>
+      matchesSportLevelFilter(p, adminFilterSport, adminFilterLevel),
+    );
+    return [...list].sort((a, b) => displayName(a.name).localeCompare(displayName(b.name)));
+  }, [players, adminFilterSport, adminFilterLevel]);
+
+  const adminLevelOptions = useMemo(() => {
+    if (!adminFilterSport) return LEVEL_ROW_ORDER;
+    const keys = validLevelsBySport.get(adminFilterSport);
+    if (!keys) return LEVEL_ROW_ORDER;
+    return LEVEL_ROW_ORDER.filter((r) => keys.includes(r.key));
+  }, [adminFilterSport, validLevelsBySport]);
+
+  const openAddAdminModal = useCallback(() => {
+    setAdminModalMode("add");
+    setAdminModalPlayerId(null);
+    setAdminDraftName("");
+    setAdminDraftMembershipNo("");
+    setAdminDraftSports([]);
+    setAdminModalError(null);
+  }, []);
+
+  const openEditAdminModal = useCallback(
+    (playerId: string) => {
+      const p = players.find((x) => x.id === playerId);
+      if (!p) return;
+
+      const bySport = new Map<string, string>(); // sport -> levelKey
+      for (const se of p.sports) {
+        const sport = normalizeSportName(se.sport);
+        const levelKey = canonicalLevelFromAuction(se.level);
+        if (!levelKey) continue;
+        bySport.set(sport, levelKey);
+      }
+
+      setAdminModalMode("edit");
+      setAdminModalPlayerId(playerId);
+      setAdminDraftName(p.name);
+      setAdminDraftMembershipNo(p.membershipNo ?? "");
+      setAdminDraftSports(
+        SPORT_COL_ORDER.filter((s) => bySport.has(s)).map((sport) => ({
+          sport,
+          levelKey: bySport.get(sport)!,
+        })),
+      );
+      setAdminModalError(null);
+    },
+    [players],
+  );
+
+  const closeAdminModal = useCallback(() => {
+    setAdminModalMode(null);
+    setAdminModalPlayerId(null);
+    setAdminModalError(null);
+  }, []);
+
+  const saveAdminModal = useCallback(() => {
+    if (!adminModalMode) return;
+    setAdminModalError(null);
+
+    const membershipNo = adminDraftMembershipNo.trim() || null;
+    const sports = [...adminDraftSports];
+    const sportsClean = sports
+      .filter((s) => validLevelsBySport.has(s.sport) && validLevelsBySport.get(s.sport)!.includes(s.levelKey))
+      .reduce((acc, cur) => {
+        // Dedup by sport; last selection wins.
+        acc.set(cur.sport, cur.levelKey);
+        return acc;
+      }, new Map<string, string>());
+
+    const chosen = [...sportsClean.entries()].map(([sport, levelKey]) => ({
+      sport,
+      levelKey,
+      level: levelLabelByKey.get(levelKey) ?? levelKey,
+    }));
+
+    if (chosen.length === 0) {
+      setAdminModalError("Select at least one sport and level.");
+      return;
+    }
+
+    const builtSports = chosen.map((c) => ({
+      sport: c.sport,
+      level: c.level,
+    }));
+
+    if (adminModalMode === "add") {
+      const name = adminDraftName.trim();
+      if (!name) {
+        setAdminModalError("Name is required.");
+        return;
+      }
+      const id = normalizePlayerKey(name);
+      if (players.some((p) => p.id === id)) {
+        setAdminModalError("A player with this name already exists.");
+        return;
+      }
+
+      const reg = registrations?.get(id) ?? null;
+      const photoUrl = reg?.photoUrl ?? null;
+      const age = reg ? registrationAge(reg, refDate) : null;
+
+      const newPlayer: Player = {
+        id,
+        name: reg?.name ?? name,
+        photoUrl,
+        age,
+        membershipNo: membershipNo ?? reg?.membershipNo ?? null,
+        sports: builtSports,
+        registrationLevelsText: reg?.levelsText ?? null,
+      };
+
+      setPlayers((prev) => [...prev, newPlayer]);
+
+      if (registrations) {
+        setRegistrations((prev) => {
+          const next = new Map(prev ?? []);
+          next.set(id, {
+            key: id,
+            name: reg?.name ?? name,
+            membershipNo: membershipNo ?? reg?.membershipNo ?? null,
+            dob: reg?.dob ?? null,
+            photoUrl: reg?.photoUrl ?? null,
+            sportsList: builtSports.map((s) => s.sport).join(", "),
+            levelsText: builtSports.map((s) => s.level).join(", "),
+          });
+          return next;
+        });
+      }
+    } else {
+      const id = adminModalPlayerId;
+      if (!id) return;
+
+      setPlayers((prev) =>
+        prev.map((p) =>
+          p.id === id
+            ? {
+                ...p,
+                membershipNo: membershipNo,
+                sports: builtSports,
+              }
+            : p,
+        ),
+      );
+
+      setRegistrations((prev) => {
+        if (!prev) return prev;
+        const reg = prev.get(id);
+        if (!reg) return prev;
+        const next = new Map(prev);
+        next.set(id, {
+          ...reg,
+          membershipNo,
+          sportsList: builtSports.map((s) => s.sport).join(", "),
+          levelsText: builtSports.map((s) => s.level).join(", "),
+        });
+        return next;
+      });
+    }
+
+    closeAdminModal();
+  }, [
+    adminModalMode,
+    adminModalPlayerId,
+    adminDraftName,
+    adminDraftMembershipNo,
+    adminDraftSports,
+    validLevelsBySport,
+    levelLabelByKey,
+    players,
+    registrations,
+    refDate,
+    closeAdminModal,
+  ]);
 
   const executeSale = useCallback(
     (amt: number) => {
@@ -727,19 +1009,57 @@ export function App() {
     executeSale(bidConfirm.amount);
   };
 
-  const saleRows = useMemo(() => {
-    return [...sales]
-      .sort((a, b) => b.at - a.at)
-      .map((s) => {
-        const pl = players.find((p) => p.id === s.playerId);
-        const tm = teams.find((t) => t.id === s.teamId);
-        return {
-          ...s,
-          playerName: pl?.name ?? s.playerId,
-          teamName: tm?.name ?? s.teamId,
-        };
-      });
-  }, [sales, players, teams]);
+  const soldRows = useMemo(() => {
+    const levelRank = new Map(LEVEL_ROW_ORDER.map((x, i) => [x.key, i] as const));
+    const allRows = [...sales].map((s) => {
+      const pl = players.find((p) => p.id === s.playerId) ?? null;
+      const tm = teams.find((t) => t.id === s.teamId) ?? null;
+      const sportLevels = (pl?.sports ?? [])
+        .map((se) => ({
+          sport: normalizeSportName(se.sport),
+          levelKey: canonicalLevelFromAuction(se.level),
+        }))
+        .filter((x): x is { sport: string; levelKey: string } => x.levelKey != null);
+
+      const sports = [...new Set(sportLevels.map((x) => x.sport))];
+      return {
+        ...s,
+        player: pl,
+        team: tm,
+        playerName: pl?.name ?? s.playerId,
+        teamName: tm?.name ?? s.teamId,
+        sportLevels,
+        sports,
+        bestLevelRank: Math.min(
+          ...sportLevels.map((x) => levelRank.get(x.levelKey) ?? 999),
+          999,
+        ),
+      };
+    });
+
+    let list = allRows;
+    if (soldFilterTeam) {
+      list = list.filter((r) => r.teamId === soldFilterTeam);
+    }
+    if (soldFilterSport || soldFilterLevel) {
+      list = list.filter((r) =>
+        r.sportLevels.some((x) => {
+          const sportOk = !soldFilterSport || x.sport === soldFilterSport;
+          const levelOk = !soldFilterLevel || x.levelKey === soldFilterLevel;
+          return sportOk && levelOk;
+        }),
+      );
+    }
+
+    list = [...list].sort((a, b) => {
+      if (soldSortBy === "price-desc") return b.amount - a.amount || b.at - a.at;
+      if (soldSortBy === "price-asc") return a.amount - b.amount || b.at - a.at;
+      if (soldSortBy === "level")
+        return a.bestLevelRank - b.bestLevelRank || b.amount - a.amount || b.at - a.at;
+      return b.at - a.at;
+    });
+    return list;
+  }, [sales, players, teams, soldFilterTeam, soldFilterSport, soldFilterLevel, soldSortBy]);
 
   const beginEditSale = useCallback(
     (sale: Sale) => {
@@ -880,6 +1200,23 @@ export function App() {
     commitSaleEdit(editConfirm.amount);
   }, [editConfirm, commitSaleEdit]);
 
+  const soldRowsBySportForTeam = useMemo(() => {
+    if (!soldFilterTeam) return null;
+    const sportsToShow = soldFilterSport ? [soldFilterSport] : [...SPORT_COL_ORDER];
+    return sportsToShow.map((sport) => ({
+      sport,
+      rows: soldRows.filter((r) => r.sports.includes(sport)),
+    }));
+  }, [soldFilterTeam, soldFilterSport, soldRows]);
+
+  const soldRowsFourColumns = useMemo(() => {
+    if (soldFilterTeam) return null;
+    const cols: Array<typeof soldRows> = teams.map(
+      (t) => soldRows.filter((r) => r.teamId === t.id),
+    );
+    return cols;
+  }, [soldRows, soldFilterTeam, teams]);
+
   const unlockActions = useCallback(() => {
     if (authPassword !== ACTIONS_PASSWORD) {
       setAuthError("Incorrect password.");
@@ -898,7 +1235,7 @@ export function App() {
   }, [authPassword, pendingProtectedPage]);
 
   const navigatePage = useCallback(
-    (next: "setup" | "dashboard" | "auction") => {
+    (next: "setup" | "admin" | "dashboard" | "auction") => {
       if (next === "dashboard") {
         setPage("dashboard");
         return;
@@ -934,17 +1271,24 @@ export function App() {
           </button>
           <button
             type="button"
+            className={page === "admin" ? "active" : "secondary"}
+            onClick={() => navigatePage("admin")}
+          >
+            2. Admin / Data Management
+          </button>
+          <button
+            type="button"
             className={page === "dashboard" ? "active" : "secondary"}
             onClick={() => navigatePage("dashboard")}
           >
-            2. Dashboard
+            3. Dashboard
           </button>
           <button
             type="button"
             className={page === "auction" ? "active" : "secondary"}
             onClick={() => navigatePage("auction")}
           >
-            3. Auction
+            4. Auction
           </button>
         </div>
       </header>
@@ -973,20 +1317,7 @@ export function App() {
       {page === "setup" && (
         <section className="upload-row">
           <div className="upload-box">
-          <label htmlFor="f-reg">1. Player registrations (KREEDE…Registrations.xlsx)</label>
-          <input
-            id="f-reg"
-            type="file"
-            accept=".xlsx,.xls"
-            onChange={(e) => void onRegistrationsFile(e.target.files?.[0] ?? null)}
-          />
-          <p className="hint">
-            Uses the <code>ALL SPORT</code> sheet: photo column (value or hyperlink), age,
-            ratings.
-          </p>
-          </div>
-          <div className="upload-box">
-            <label htmlFor="f-auc">2. Consolidated auction sheet (KreedeAuctionSheet.xlsx)</label>
+            <label htmlFor="f-auc">1. Consolidated auction sheet (KreedeAuctionSheet.xlsx)</label>
             <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
               <input
                 id="f-auc"
@@ -1000,11 +1331,106 @@ export function App() {
               </button>
             </div>
           <p className="hint">
-              Uploading (or linking) this file loads players and also seeds sales from the
-              <code>Sold/Unsold</code>, <code>Team</code>, and <code>Amount</code> columns.
+              Upload this single consolidated workbook; it loads player info/sports and seeds sales
+              from <code>Sold/Unsold</code>, <code>Team</code>, and <code>Amount</code>.
               Use “Reset sales from file” to revert the app to whatever the file currently has.
           </p>
           </div>
+        </section>
+      )}
+      {page === "setup" && hasSupabaseConfig() && dbImportStatus && (
+        <p className="hint" style={{ marginTop: "-0.35rem", marginBottom: "0.9rem" }}>
+          {dbImportStatus}
+        </p>
+      )}
+      {page === "setup" && !hasSupabaseConfig() && (
+        <p className="hint" style={{ marginTop: "-0.35rem", marginBottom: "0.9rem" }}>
+          Supabase sync is disabled. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` plus
+          server env vars (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`) to enable DB import.
+        </p>
+      )}
+
+      {page === "admin" && (
+        <section className="card" style={{ marginBottom: "1.25rem" }}>
+          <h2 style={{ marginTop: 0 }}>Admin / Data Management</h2>
+
+          <div className="toolbar toolbar-filters">
+            <label className="filter-field">
+              <span>Sport</span>
+              <select
+                value={adminFilterSport}
+                onChange={(e) => setAdminFilterSport(e.target.value)}
+              >
+                <option value="">All sports</option>
+                {SPORT_COL_ORDER.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="filter-field">
+              <span>Level</span>
+              <select
+                value={adminFilterLevel}
+                onChange={(e) => setAdminFilterLevel(e.target.value)}
+              >
+                <option value="">All levels</option>
+                {adminLevelOptions.map(({ key, label }) => (
+                  <option key={key} value={key}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label style={{ marginLeft: "auto" }}>
+              <button type="button" onClick={openAddAdminModal}>
+                + Add player
+              </button>
+            </label>
+          </div>
+
+          <p className="hint" style={{ marginTop: 0, marginBottom: "0.75rem" }}>
+            Filter by Sport + Level, then edit a player&apos;s selected sports and levels.
+          </p>
+
+          {adminFilteredPlayers.length === 0 ? (
+            <p className="hint">No players match the selected filters.</p>
+          ) : (
+            <div className="admin-player-grid">
+              {adminFilteredPlayers.map((p) => (
+                <div key={p.id} className="admin-player-card">
+                  <div style={{ display: "flex", gap: "0.65rem", alignItems: "flex-start" }}>
+                    <div>
+                      <div style={{ fontWeight: 700, color: "var(--text)" }}>
+                        {displayName(p.name)}
+                      </div>
+                      <div className="small" style={{ fontSize: "0.82rem", color: "var(--muted)" }}>
+                        {p.membershipNo ? `Category: ${p.membershipNo}` : "Category: —"}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="tag-list" style={{ marginTop: "0.5rem" }}>
+                    {p.sports.length === 0 ? (
+                      <span className="tag">No sports</span>
+                    ) : (
+                      p.sports.map((s) => (
+                        <span key={`${p.id}-${s.sport}-${s.level}`} className="tag">
+                          {s.sport}: {s.level}
+                        </span>
+                      ))
+                    )}
+                  </div>
+                  <div className="admin-player-actions">
+                    <button type="button" className="secondary" onClick={() => openEditAdminModal(p.id)}>
+                      Edit
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -1422,7 +1848,68 @@ export function App() {
 
           {tab === "sold" && (
             <div className="card">
-              {saleRows.length === 0 ? (
+              <div className="toolbar toolbar-filters">
+                <label className="filter-field">
+                  <span>Team</span>
+                  <select
+                    value={soldFilterTeam}
+                    onChange={(e) => setSoldFilterTeam(e.target.value)}
+                  >
+                    <option value="">All teams</option>
+                    {teams.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="filter-field">
+                  <span>Sport</span>
+                  <select
+                    value={soldFilterSport}
+                    onChange={(e) => setSoldFilterSport(e.target.value)}
+                  >
+                    <option value="">All sports</option>
+                    {SPORT_COL_ORDER.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="filter-field">
+                  <span>Level</span>
+                  <select
+                    value={soldFilterLevel}
+                    onChange={(e) => setSoldFilterLevel(e.target.value)}
+                  >
+                    <option value="">All levels</option>
+                    {LEVEL_ROW_ORDER.map(({ key, label }) => (
+                      <option key={key} value={key}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="filter-field">
+                  <span>Sort</span>
+                  <select
+                    value={soldSortBy}
+                    onChange={(e) =>
+                      setSoldSortBy(
+                        e.target.value as "recent" | "level" | "price-desc" | "price-asc",
+                      )
+                    }
+                  >
+                    <option value="recent">Latest sold first</option>
+                    <option value="level">Level (Titan → Challenger)</option>
+                    <option value="price-desc">Price paid (high → low)</option>
+                    <option value="price-asc">Price paid (low → high)</option>
+                  </select>
+                </label>
+              </div>
+
+              {soldRows.length === 0 ? (
                 <p className="hint">No sales yet.</p>
               ) : (
                 <>
@@ -1430,86 +1917,78 @@ export function App() {
                     Cancel a sale to refund the team and return the player to Unsold. Edit to
                     change the winning team or price (slot rules and purses are re-checked).
                   </p>
-                  <div className="sales-list sales-list-sold">
-                    {saleRows.map((r) => (
-                      <div key={`${r.playerId}-${r.at}`} className="sale-row">
-                        <div className="sale-row-main">
-                          <strong>{r.playerName}</strong> → {r.teamName}
-                          <span className="sale-row-amount">{formatInrCompact(r.amount)}</span>
-                        </div>
-                        <div className="sale-row-actions">
-                          <button type="button" className="secondary" onClick={() => beginEditSale(r)}>
-                            Edit
-                          </button>
-                          <button type="button" className="danger" onClick={() => cancelSale(r)}>
-                            Cancel sale
-                          </button>
-                        </div>
-                        {editingSale && sameSale(editingSale, r) && (
-                          <div className="sale-edit-panel">
-                            <label
-                              style={{
-                                display: "block",
-                                marginBottom: "0.5rem",
-                                fontSize: "0.85rem",
-                              }}
-                            >
-                              Team
-                              <select
-                                value={editTeamId}
-                                onChange={(e) => setEditTeamId(e.target.value)}
-                                style={{ width: "100%", marginTop: "0.35rem" }}
-                              >
-                                {teams.map((t) => (
-                                  <option key={t.id} value={t.id}>
-                                    {t.name} — {formatInrCompact(t.purse)} left
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
-                            <label
-                              style={{
-                                display: "block",
-                                marginBottom: "0.65rem",
-                                fontSize: "0.85rem",
-                              }}
-                            >
-                              Amount (INR)
-                              <input
-                                type="text"
-                                inputMode="decimal"
-                                value={editAmountText}
-                                onChange={(e) => setEditAmountText(e.target.value)}
-                                placeholder="e.g. 87L · 1.5cr"
-                                style={{ width: "100%", marginTop: "0.35rem" }}
-                              />
-                            </label>
-                            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
-                              <button type="button" onClick={() => void saveSaleEdit()}>
-                                Save changes
-                              </button>
-                              <button
-                                type="button"
-                                className="secondary"
-                                onClick={() => {
+                  {!soldFilterTeam && soldRowsFourColumns && (
+                    <div className="sold-grid-four">
+                      {soldRowsFourColumns.map((col, idx) => {
+                        const team = teams[idx];
+                        return (
+                        <div key={`sold-col-${team?.id ?? idx}`} className="sold-column card">
+                          <h4 className="sold-column-title">{team?.name ?? `Column ${idx + 1}`}</h4>
+                          <div className="sales-list sales-list-sold">
+                            {col.map((r) => (
+                              <SoldRow
+                                key={`${r.playerId}-${r.at}-${idx}`}
+                                row={r}
+                                teams={teams}
+                                editingSale={editingSale}
+                                editTeamId={editTeamId}
+                                setEditTeamId={setEditTeamId}
+                                editAmountText={editAmountText}
+                                setEditAmountText={setEditAmountText}
+                                saleEditError={saleEditError}
+                                beginEditSale={beginEditSale}
+                                cancelSale={cancelSale}
+                                saveSaleEdit={saveSaleEdit}
+                                onDoneEdit={() => {
                                   setEditingSale(null);
                                   setEditConfirm(null);
                                   setSaleEditError(null);
                                 }}
-                              >
-                                Done
-                              </button>
-                            </div>
-                            {saleEditError && editingSale && sameSale(editingSale, r) && (
-                              <p className="error" style={{ marginTop: "0.5rem", marginBottom: 0 }}>
-                                {saleEditError}
-                              </p>
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      )})}
+                    </div>
+                  )}
+                  {soldFilterTeam && soldRowsBySportForTeam && (
+                    <div className="sold-grid-by-sport">
+                      {soldRowsBySportForTeam.map((g) => (
+                        <div key={g.sport} className="sold-column card">
+                          <h4 className="sold-column-title">
+                            {g.sport} ({g.rows.length})
+                          </h4>
+                          <div className="sales-list sales-list-sold">
+                            {g.rows.length === 0 ? (
+                              <p className="hint">No sold players.</p>
+                            ) : (
+                              g.rows.map((r) => (
+                                <SoldRow
+                                  key={`${r.playerId}-${r.at}-${g.sport}`}
+                                  row={r}
+                                  teams={teams}
+                                  editingSale={editingSale}
+                                  editTeamId={editTeamId}
+                                  setEditTeamId={setEditTeamId}
+                                  editAmountText={editAmountText}
+                                  setEditAmountText={setEditAmountText}
+                                  saleEditError={saleEditError}
+                                  beginEditSale={beginEditSale}
+                                  cancelSale={cancelSale}
+                                  saveSaleEdit={saveSaleEdit}
+                                  onDoneEdit={() => {
+                                    setEditingSale(null);
+                                    setEditConfirm(null);
+                                    setSaleEditError(null);
+                                  }}
+                                />
+                              ))
                             )}
                           </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -1606,7 +2085,7 @@ export function App() {
 
           <h2 style={{ marginTop: "1.25rem" }}>Recent sales</h2>
           <div className="sales-list sales-list-compact">
-            {saleRows.slice(0, 8).map((r) => (
+            {soldRows.slice(0, 8).map((r) => (
               <div key={`${r.playerId}-${r.at}`}>
                 <span>{r.playerName}</span>
                 <span>{formatInrCompact(r.amount)}</span>
@@ -1724,55 +2203,190 @@ export function App() {
             </div>
 
             <p className="hint" style={{ marginTop: "0.35rem" }}>
-              Ordered Titan → Challenger. Shows players that match the configured levels for this
-              sport.
+              One row per level (Titan → Challenger). Columns show players sold to each team and
+              the final Unsold list.
             </p>
 
-            <div className="sport-players-sections">
-              {sportPlayersByLevel.map((b) => (
-                <div key={b.levelKey} className="sport-players-level-block">
-                  <h4 className="sport-players-level-title">{b.label}</h4>
-
-                  <div className="sport-players-subtitle">Picked (sold)</div>
-                  {b.picked.length === 0 ? (
-                    <div className="hint" style={{ marginTop: "0.2rem" }}>
-                      —
-                    </div>
-                  ) : (
-                    <div className="sport-players-list">
-                      {b.picked.map((p) => {
-                        const teamId = saleByPlayerId.get(p.id);
-                        const teamShort = teamId ? shortTeamLabelById.get(teamId) ?? teamId : "";
+            <div className="sport-players-table-wrap">
+              <table className="matrix-table matrix-table-compact sport-players-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Level</th>
+                    {teams.map((t) => (
+                      <th key={t.id} scope="col">
+                        {shortTeamLabelById.get(t.id) ?? t.name}
+                      </th>
+                    ))}
+                    <th scope="col">Unsold</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sportPlayersByLevel.map((b) => (
+                    <tr key={b.levelKey}>
+                      <th scope="row">{b.label}</th>
+                      {teams.map((t) => {
+                        const list = b.byTeam.get(t.id) ?? [];
                         return (
-                          <div key={`${p.id}-${b.levelKey}`} className="sport-player-row">
-                            <span className="sport-player-name">{displayName(p.name)}</span>
-                            {teamShort ? (
-                              <span className="sport-player-team">· {teamShort}</span>
-                            ) : null}
-                          </div>
+                          <td key={`${b.levelKey}-${t.id}`}>
+                            {list.length === 0 ? (
+                              <span className="hint">—</span>
+                            ) : (
+                              <div className="sport-players-cell-list">
+                                {list.map((p) => (
+                                  <div key={`${b.levelKey}-${t.id}-${p.id}`} className="sport-player-name">
+                                    {displayName(p.name)}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </td>
                         );
                       })}
-                    </div>
-                  )}
+                      <td>
+                        {b.unsold.length === 0 ? (
+                          <span className="hint">—</span>
+                        ) : (
+                          <div className="sport-players-cell-list">
+                            {b.unsold.map((p) => (
+                              <div key={`${b.levelKey}-unsold-${p.id}`} className="sport-player-name">
+                                {displayName(p.name)}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
 
-                  <div className="sport-players-subtitle" style={{ marginTop: "0.75rem" }}>
-                    Available (pending)
+      {adminModalMode && (
+        <div
+          className="admin-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Admin player editor"
+          onClick={() => closeAdminModal()}
+        >
+          <div
+            className="admin-modal-dialog card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="admin-modal-header">
+              <h3 style={{ margin: 0 }}>
+                {adminModalMode === "add" ? "Add player" : "Edit player"}
+              </h3>
+              <button
+                type="button"
+                className="photo-lightbox-close"
+                style={{ position: "static" }}
+                onClick={() => closeAdminModal()}
+              >
+                Close
+              </button>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.85rem" }}>
+              <label style={{ display: "block", fontSize: "0.85rem" }}>
+                Name
+                {adminModalMode === "edit" ? (
+                  <div style={{ marginTop: "0.35rem", color: "var(--muted)" }}>
+                    {adminDraftName}
                   </div>
-                  {b.pending.length === 0 ? (
-                    <div className="hint" style={{ marginTop: "0.2rem" }}>
-                      —
+                ) : (
+                  <input
+                    type="text"
+                    value={adminDraftName}
+                    onChange={(e) => setAdminDraftName(e.target.value)}
+                    style={{ width: "100%", marginTop: "0.35rem" }}
+                  />
+                )}
+              </label>
+
+              <label style={{ display: "block", fontSize: "0.85rem" }}>
+                Category (Membership No)
+                <input
+                  type="text"
+                  value={adminDraftMembershipNo}
+                  onChange={(e) => setAdminDraftMembershipNo(e.target.value)}
+                  placeholder="Optional"
+                  style={{ width: "100%", marginTop: "0.35rem" }}
+                />
+              </label>
+            </div>
+
+            <div style={{ marginTop: "1rem" }}>
+              <div className="sport-players-subtitle" style={{ marginBottom: "0.35rem" }}>
+                Sports + Levels
+              </div>
+
+              <div className="admin-sport-editor">
+                {SPORT_COL_ORDER.map((sport) => {
+                  const validKeys = validLevelsBySport.get(sport) ?? [];
+                  if (validKeys.length === 0) return null;
+                  const enabled = adminDraftSports.some((s) => s.sport === sport);
+                  const levelKey = adminDraftSports.find((s) => s.sport === sport)?.levelKey ?? validKeys[0]!;
+                  return (
+                    <div key={sport} className="admin-sport-row">
+                      <label style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                        <input
+                          type="checkbox"
+                          checked={enabled}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setAdminDraftSports((prev) => {
+                              const exists = prev.some((x) => x.sport === sport);
+                              if (checked && !exists) return [...prev, { sport, levelKey: validKeys[0] }];
+                              if (!checked && exists) return prev.filter((x) => x.sport !== sport);
+                              return prev;
+                            });
+                          }}
+                        />
+                        <span style={{ fontWeight: 700, color: "var(--text)" }}>{sport}</span>
+                      </label>
+                      {enabled ? (
+                        <select
+                          value={levelKey}
+                          onChange={(e) => {
+                            const newKey = e.target.value;
+                            setAdminDraftSports((prev) =>
+                              prev.map((x) =>
+                                x.sport === sport ? { ...x, levelKey: newKey } : x,
+                              ),
+                            );
+                          }}
+                          style={{ marginLeft: "auto" }}
+                        >
+                          {validKeys.map((k) => (
+                            <option key={k} value={k}>
+                              {levelLabelByKey.get(k) ?? k}
+                            </option>
+                          ))}
+                        </select>
+                      ) : null}
                     </div>
-                  ) : (
-                    <div className="sport-players-list">
-                      {b.pending.map((p) => (
-                        <div key={`${p.id}-${b.levelKey}-pending`} className="sport-player-row">
-                          <span className="sport-player-name">{displayName(p.name)}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ))}
+                  );
+                })}
+              </div>
+            </div>
+
+            {adminModalError && (
+              <p className="error" style={{ marginTop: "0.75rem", marginBottom: 0 }}>
+                {adminModalError}
+              </p>
+            )}
+
+            <div className="bid-confirm-actions" style={{ marginTop: "1rem" }}>
+              <button type="button" onClick={() => saveAdminModal()}>
+                Save
+              </button>
+              <button type="button" className="secondary" onClick={() => closeAdminModal()}>
+                Cancel
+              </button>
             </div>
           </div>
         </div>
@@ -1848,4 +2462,106 @@ function PlayerAvatar({
     );
   }
   return <div className={cls}>{initials(player.name)}</div>;
+}
+
+function SoldRow({
+  row,
+  teams,
+  editingSale,
+  editTeamId,
+  setEditTeamId,
+  editAmountText,
+  setEditAmountText,
+  saleEditError,
+  beginEditSale,
+  cancelSale,
+  saveSaleEdit,
+  onDoneEdit,
+}: {
+  row: Sale & {
+    playerName: string;
+    teamName: string;
+  };
+  teams: Team[];
+  editingSale: Sale | null;
+  editTeamId: string;
+  setEditTeamId: (v: string) => void;
+  editAmountText: string;
+  setEditAmountText: (v: string) => void;
+  saleEditError: string | null;
+  beginEditSale: (s: Sale) => void;
+  cancelSale: (s: Sale) => void;
+  saveSaleEdit: () => void;
+  onDoneEdit: () => void;
+}) {
+  return (
+    <div className="sale-row">
+      <div className="sale-row-main">
+        <strong>{row.playerName}</strong> → {row.teamName}
+        <span className="sale-row-amount">{formatInrCompact(row.amount)}</span>
+      </div>
+      <div className="sale-row-actions">
+        <button type="button" className="secondary" onClick={() => beginEditSale(row)}>
+          Edit
+        </button>
+        <button type="button" className="danger" onClick={() => cancelSale(row)}>
+          Cancel sale
+        </button>
+      </div>
+      {editingSale && sameSale(editingSale, row) && (
+        <div className="sale-edit-panel">
+          <label
+            style={{
+              display: "block",
+              marginBottom: "0.5rem",
+              fontSize: "0.85rem",
+            }}
+          >
+            Team
+            <select
+              value={editTeamId}
+              onChange={(e) => setEditTeamId(e.target.value)}
+              style={{ width: "100%", marginTop: "0.35rem" }}
+            >
+              {teams.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name} — {formatInrCompact(t.purse)} left
+                </option>
+              ))}
+            </select>
+          </label>
+          <label
+            style={{
+              display: "block",
+              marginBottom: "0.65rem",
+              fontSize: "0.85rem",
+            }}
+          >
+            Amount (INR)
+            <input
+              type="text"
+              inputMode="decimal"
+              value={editAmountText}
+              onChange={(e) => setEditAmountText(e.target.value)}
+              placeholder="e.g. 87L · 1.5cr"
+              style={{ width: "100%", marginTop: "0.35rem" }}
+            />
+          </label>
+          <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+            <button type="button" onClick={() => void saveSaleEdit()}>
+              Save changes
+            </button>
+            <button type="button" className="secondary" onClick={onDoneEdit}>
+              Done
+            </button>
+          </div>
+          {saleEditError && editingSale && sameSale(editingSale, row) && (
+            <p className="error" style={{ marginTop: "0.5rem", marginBottom: 0 }}>
+              {saleEditError}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
