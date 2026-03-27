@@ -46,6 +46,7 @@ import {
 import { MinSlotsMatrix } from "./components/LeagueSlotTables";
 import { formatInrCompact, parseBidInput } from "./lib/moneyInr";
 import { hasSupabaseConfig } from "./lib/supabase/client";
+import { upsertAdminPlayer } from "./lib/supabase/adminMutations";
 import { uploadWorkbooksToDb } from "./lib/supabase/importUpload";
 import { loadSnapshotFromSupabase } from "./lib/supabase/snapshot";
 
@@ -814,7 +815,7 @@ export function App() {
     setAdminModalError(null);
   }, []);
 
-  const saveAdminModal = useCallback(() => {
+  const saveAdminModal = useCallback(async () => {
     if (!adminModalMode) return;
     setAdminModalError(null);
 
@@ -870,52 +871,93 @@ export function App() {
         registrationLevelsText: reg?.levelsText ?? null,
       };
 
-      setPlayers((prev) => [...prev, newPlayer]);
-
-      if (registrations) {
-        setRegistrations((prev) => {
-          const next = new Map(prev ?? []);
-          next.set(id, {
-            key: id,
+      if (hasSupabaseConfig()) {
+        try {
+          await upsertAdminPlayer({
+            mode: "add",
+            playerId: id,
             name: reg?.name ?? name,
             membershipNo: membershipNo ?? reg?.membershipNo ?? null,
-            dob: reg?.dob ?? null,
-            photoUrl: reg?.photoUrl ?? null,
+            sports: chosen.map((c) => ({ sport: c.sport, levelKey: c.levelKey })),
+          });
+          const snapshot = await loadSnapshotFromSupabase();
+          if (snapshot) {
+            setPlayers(snapshot.players);
+            if (snapshot.teams.length > 0) setTeams(snapshot.teams);
+            setSales(snapshot.sales);
+          }
+        } catch (e) {
+          setAdminModalError(e instanceof Error ? e.message : "Could not save player to DB.");
+          return;
+        }
+      } else {
+        setPlayers((prev) => [...prev, newPlayer]);
+        if (registrations) {
+          setRegistrations((prev) => {
+            const next = new Map(prev ?? []);
+            next.set(id, {
+              key: id,
+              name: reg?.name ?? name,
+              membershipNo: membershipNo ?? reg?.membershipNo ?? null,
+              dob: reg?.dob ?? null,
+              photoUrl: reg?.photoUrl ?? null,
+              sportsList: builtSports.map((s) => s.sport).join(", "),
+              levelsText: builtSports.map((s) => s.level).join(", "),
+            });
+            return next;
+          });
+        }
+      }
+    } else {
+      const id = adminModalPlayerId;
+      if (!id) return;
+
+      if (hasSupabaseConfig()) {
+        try {
+          await upsertAdminPlayer({
+            mode: "edit",
+            playerId: id,
+            name: adminDraftName,
+            membershipNo,
+            sports: chosen.map((c) => ({ sport: c.sport, levelKey: c.levelKey })),
+          });
+          const snapshot = await loadSnapshotFromSupabase();
+          if (snapshot) {
+            setPlayers(snapshot.players);
+            if (snapshot.teams.length > 0) setTeams(snapshot.teams);
+            setSales(snapshot.sales);
+          }
+        } catch (e) {
+          setAdminModalError(e instanceof Error ? e.message : "Could not update player in DB.");
+          return;
+        }
+      } else {
+        setPlayers((prev) =>
+          prev.map((p) =>
+            p.id === id
+              ? {
+                  ...p,
+                  membershipNo: membershipNo,
+                  sports: builtSports,
+                }
+              : p,
+          ),
+        );
+
+        setRegistrations((prev) => {
+          if (!prev) return prev;
+          const reg = prev.get(id);
+          if (!reg) return prev;
+          const next = new Map(prev);
+          next.set(id, {
+            ...reg,
+            membershipNo,
             sportsList: builtSports.map((s) => s.sport).join(", "),
             levelsText: builtSports.map((s) => s.level).join(", "),
           });
           return next;
         });
       }
-    } else {
-      const id = adminModalPlayerId;
-      if (!id) return;
-
-      setPlayers((prev) =>
-        prev.map((p) =>
-          p.id === id
-            ? {
-                ...p,
-                membershipNo: membershipNo,
-                sports: builtSports,
-              }
-            : p,
-        ),
-      );
-
-      setRegistrations((prev) => {
-        if (!prev) return prev;
-        const reg = prev.get(id);
-        if (!reg) return prev;
-        const next = new Map(prev);
-        next.set(id, {
-          ...reg,
-          membershipNo,
-          sportsList: builtSports.map((s) => s.sport).join(", "),
-          levelsText: builtSports.map((s) => s.level).join(", "),
-        });
-        return next;
-      });
     }
 
     closeAdminModal();
@@ -931,6 +973,9 @@ export function App() {
     registrations,
     refDate,
     closeAdminModal,
+    setTeams,
+    setSales,
+    adminDraftName,
   ]);
 
   const executeSale = useCallback(
